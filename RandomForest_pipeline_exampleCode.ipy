@@ -1,0 +1,239 @@
+"""
+Comprehensive scikit-learn pipeline example
+- Handles data wrangling (imputation, simple feature engineering)
+- Column transformations (numerical, categorical)
+- Encoding (OneHot)
+- Feature scaling (StandardScaler)
+- Feature selection (SelectKBest or SelectFromModel)
+- Hyperparameter tuning using RandomizedSearchCV and GridSearchCV
+- Demonstrates pre-pruning via tree-based hyperparameters (max_depth, min_samples_leaf)
+- Uses pipeline end-to-end for training, evaluation, and prediction
+
+This example uses the breast cancer dataset (classification). To adapt for regression, swap the estimator and scoring accordingly.
+
+Usage: copy-paste into a single Python file and run. Comments explain each section.
+"""
+
+import numpy as np
+import pandas as pd
+from sklearn.datasets import load_breast_cancer
+from sklearn.model_selection import train_test_split, StratifiedKFold, RandomizedSearchCV, GridSearchCV
+from sklearn.pipeline import Pipeline
+from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import StandardScaler, OneHotEncoder
+from sklearn.feature_selection import SelectKBest, mutual_info_classif, SelectFromModel
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import classification_report, roc_auc_score, accuracy_score, confusion_matrix
+import joblib
+from scipy import stats
+
+# -----------------------
+# 1. Load data (example)
+# -----------------------
+data = load_breast_cancer(as_frame=True)
+X = data.frame.drop(columns=[data.target_names[0]]) if False else data.frame.drop(columns=["target"])  # safe fallback
+# Actually use the dataset properly
+X = data.data.copy()
+y = data.target.copy()
+
+# Quick train/test split
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.2, stratify=y, random_state=42
+)
+
+# -----------------------
+# 2. Identify column types
+# -----------------------
+# For this dataset most features are numeric; this section demonstrates how to handle mixed data
+numeric_features = X.select_dtypes(include=[np.number]).columns.tolist()
+# Example: if you had object columns
+categorical_features = X.select_dtypes(include=["object", "category"]).columns.tolist()
+
+# -----------------------
+# 3. Preprocessing pipelines
+# -----------------------
+# Numeric pipeline: impute missing values (median) -> scale
+numeric_transformer = Pipeline(steps=[
+    ("imputer", SimpleImputer(strategy="median")),
+    ("scaler", StandardScaler()),
+])
+
+# Categorical pipeline: impute missing (most frequent) -> one-hot encode
+categorical_transformer = Pipeline(steps=[
+    ("imputer", SimpleImputer(strategy="most_frequent")),
+    ("onehot", OneHotEncoder(handle_unknown="ignore", sparse=False)),
+])
+
+# Combine into ColumnTransformer
+preprocessor = ColumnTransformer(transformers=[
+    ("num", numeric_transformer, numeric_features),
+    ("cat", categorical_transformer, categorical_features),
+], remainder="drop")
+
+# -----------------------
+# 4. Feature selection
+# -----------------------
+# Option A: SelectKBest (uses mutual information) - fast
+select_kbest = SelectKBest(score_func=mutual_info_classif)
+
+# Option B: SelectFromModel using RandomForest (model-based importance)
+# We'll set up SelectFromModel inside pipeline when used -- not instantiated here because it needs an estimator
+
+# -----------------------
+# 5. Estimator
+# -----------------------
+# Base estimator used in pipeline; we'll tune its hyperparameters later
+rf = RandomForestClassifier(n_jobs=-1, random_state=42)
+
+# -----------------------
+# 6. Full pipeline
+# -----------------------
+# Steps: preprocessing -> feature selection -> classifier
+pipeline = Pipeline(steps=[
+    ("preprocessor", preprocessor),
+    ("feature_selection", select_kbest),
+    ("clf", rf),
+])
+
+# -----------------------
+# 7. Hyperparameter search spaces
+# -----------------------
+# We'll demonstrate both RandomizedSearchCV (faster, randomized) and GridSearchCV (exhaustive)
+
+param_dist = {
+    # Feature selection: number of features to keep after SelectKBest
+    "feature_selection__k": stats.randint(5, min(40, X_train.shape[1]) + 1),
+
+    # RandomForest hyperparameters (including 'pre-pruning' style parameters)
+    "clf__n_estimators": stats.randint(50, 300),
+    "clf__max_depth": [None] + list(range(3, 20)),  # pre-pruning via max_depth
+    "clf__min_samples_split": stats.randint(2, 11),
+    "clf__min_samples_leaf": stats.randint(1, 11),
+    "clf__max_features": ["sqrt", "log2", None],
+}
+
+# A smaller grid for GridSearch example (useful after RandomizedSearch narrows ranges)
+param_grid = {
+    "feature_selection__k": [10, 15, 20, 25],
+    "clf__n_estimators": [100, 200],
+    "clf__max_depth": [5, 10, None],
+    "clf__min_samples_leaf": [1, 2, 4],
+}
+
+# -----------------------
+# 8. Cross-validation strategy and search objects
+# -----------------------
+cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+
+# Randomized search (useful to explore wide spaces quickly)
+random_search = RandomizedSearchCV(
+    estimator=pipeline,
+    param_distributions=param_dist,
+    n_iter=40,  # number of sampled parameter settings
+    scoring="roc_auc",
+    n_jobs=-1,
+    cv=cv,
+    verbose=1,
+    random_state=42,
+    refit=True,
+)
+
+# Grid search (use this if you want exhaustive search over a narrower grid)
+grid_search = GridSearchCV(
+    estimator=pipeline,
+    param_grid=param_grid,
+    scoring="roc_auc",
+    n_jobs=-1,
+    cv=cv,
+    verbose=1,
+    refit=True,
+)
+
+# -----------------------
+# 9. Run RandomizedSearchCV to find good hyperparameters
+# -----------------------
+print("Starting RandomizedSearchCV... this may take a while depending on data size and n_iter")
+random_search.fit(X_train, y_train)
+print("RandomizedSearchCV done.")
+
+print("Best parameters from RandomizedSearchCV:")
+print(random_search.best_params_)
+print(f"Best CV ROC AUC: {random_search.best_score_:.4f}")
+
+# Optionally run GridSearchCV using a narrower grid around the best params
+# We can build a focused grid around the best found values. Example shown below is basic.
+
+# Example: run grid_search if you want further fine tuning (uncomment to run)
+# print("Starting GridSearchCV (this is slower but exhaustive in the specified grid)...")
+# grid_search.fit(X_train, y_train)
+# print("GridSearchCV done.")
+# print("Best parameters from GridSearchCV:")
+# print(grid_search.best_params_)
+# print(f"Best CV ROC AUC: {grid_search.best_score_:.4f}")
+
+# -----------------------
+# 10. Evaluate the final model on the test set
+# -----------------------
+best_model = random_search.best_estimator_
+
+# Predictions
+y_pred = best_model.predict(X_test)
+if hasattr(best_model, "predict_proba"):
+    y_proba = best_model.predict_proba(X_test)[:, 1]
+else:
+    # some estimators only have decision_function
+    y_proba = best_model.decision_function(X_test)
+
+# Metrics
+print("Test set metrics:")
+print("Accuracy:", accuracy_score(y_test, y_pred))
+print("ROC AUC:", roc_auc_score(y_test, y_proba))
+print("Classification report:\n", classification_report(y_test, y_pred))
+print("Confusion matrix:\n", confusion_matrix(y_test, y_pred))
+
+# -----------------------
+# 11. Save model for later prediction
+# -----------------------
+joblib.dump(best_model, "best_pipeline_model.joblib")
+print("Saved best pipeline to best_pipeline_model.joblib")
+
+# -----------------------
+# 12. Example: load and use saved pipeline to predict on new data
+# -----------------------
+# loaded = joblib.load("best_pipeline_model.joblib")
+# sample = X_test.iloc[:3]
+# preds = loaded.predict(sample)
+# print("Sample predictions:", preds)
+
+# -----------------------
+# 13. Advanced: using a model-based feature selector (SelectFromModel)
+# -----------------------
+# If you prefer model-based selection, you can build a pipeline variant where SelectFromModel wraps a simple tree
+# Example pipeline snippet (not executed in main flow above):
+# from sklearn.feature_selection import SelectFromModel
+# tree_based = RandomForestClassifier(n_estimators=100, random_state=42)
+# sfm = SelectFromModel(estimator=tree_based, threshold="median")
+# pipeline_sfm = Pipeline(steps=[
+#     ("preprocessor", preprocessor),
+#     ("sfm", sfm),
+#     ("clf", rf),
+# ])
+
+# Then you can tune 'sfm__threshold' or 'sfm__max_features' within a search.
+
+# -----------------------
+# 14. Notes & Tips (read these!)
+# -----------------------
+# - To adapt to regression: replace RandomForestClassifier with RandomForestRegressor and
+#   use scoring="neg_mean_squared_error" (or other reg metrics).
+# - If your dataset has many categorical levels, OneHotEncoder(sparse=False) can create very wide matrices;
+#   consider using OrdinalEncoder for tree-based models or hashing tricks.
+# - You can include feature engineering steps inside the preprocessing pipeline as custom transformers.
+# - RandomizedSearchCV is often a good first step; follow with GridSearchCV in a narrowed region for final tuning.
+# - "Pre-pruning" typically refers to limiting tree complexity while training (max_depth, min_samples_leaf, etc.)
+#   These are included in the RF param space above.
+
+print("Done. The provided pipeline is ready to adapt to your dataset and extend as needed.")
+ 
